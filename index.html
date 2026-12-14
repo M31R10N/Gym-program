@@ -217,7 +217,7 @@ ol.steps li{margin-top:6px}ol.steps b{color:var(--tx)}
    in one localStorage entry (KEY below). Settings → Backup moves it between
    phones; the program you edit in the app travels with the backup.
    ════════════════════════════════════════════════════════════════════════ */
-const APP_VERSION = '2.0';
+const APP_VERSION = '2.1';
 const KEY = 'myprogram_v2';
 
 /* Gym N Go machine stacks — real plate values in kg, so the app only ever
@@ -281,7 +281,7 @@ function defaultProgram(){
 /* ── STATE ───────────────────────────────────────────────────────────── */
 function freshState(){
   return {v:2, program:defaultProgram(), prog:{}, log:[], active:null, lastDay:null,
-          settings:{awake:true, sound:true}, lastBackup:null};
+          settings:{awake:true, sound:true, lock:true}, lastBackup:null};
 }
 let S = loadState();
 let view = {name:'home'};
@@ -306,6 +306,7 @@ function fillDefaults(o){
 function save(){
   try{ localStorage.setItem(KEY, JSON.stringify(S)); }
   catch(e){ toast('Could not save — phone storage full?'); }
+  if(S.active) lockWrite();
 }
 
 /* ── HELPERS ─────────────────────────────────────────────────────────── */
@@ -460,7 +461,8 @@ function vHome(){
   h += '<div class="hero"><span class="tag">' + (inProg ? 'In progress' : 'Next up') + '</span>' +
     '<h2>Day ' + dayNum(d.id) + ' · ' + esc(d.name) + '</h2>' +
     '<div class="hero-m">' + d.exercises.length + ' exercises · about ' + estMin(d) + ' min</div>' +
-    '<button class="btn pri big full" style="margin-top:18px" onclick="' + (inProg ? 'openWorkout()' : "startWorkout('" + d.id + "')") + '">' + (inProg ? 'Continue workout' : 'Start workout') + '</button></div>';
+    '<button class="btn pri big full" style="margin-top:18px" onclick="' + (inProg ? 'openWorkout()' : "startWorkout('" + d.id + "')") + '">' + (inProg ? 'Continue workout' : 'Start workout') + '</button>' +
+    (inProg ? '<button class="btn quiet full" style="margin-top:6px;color:var(--tx3)" onclick="discard()">Discard this workout</button>' : '') + '</div>';
   const others = days().filter(x => x.id !== d.id);
   if(others.length) h += '<div class="others"><span>Or do</span>' + others.map(x =>
       '<button onclick="startWorkout(\'' + x.id + '\')">Day ' + dayNum(x.id) + ' · ' + esc(x.name) + '</button>').join('') + '</div>';
@@ -483,19 +485,37 @@ function startWorkout(dayId){
   }
   const d = dayById(dayId); if(!d) return;
   const exs = JSON.parse(JSON.stringify(d.exercises));
-  const sets = {};
+  const sets = {}, base = {};
+  const gap = daysOff(), comeback = gap >= BREAK_DAYS ? gap : 0;
   exs.forEach(ex => {
-    const w = hasW(ex) ? curW(ex) : 0;
+    let w = hasW(ex) ? curW(ex) : 0;
+    base[ex.id] = w;
+    if(comeback && w > 0) w = lighter(ex, w);
     sets[ex.id] = Array.from({length:Math.max(1, ex.sets)}, () => ({w, r:ex.hi, done:false}));
   });
   S.active = {day:d.id, dayName:d.name, date:today(), start:Date.now(), last:Date.now(), tab:'workout',
               warmup:S.program.warmup.map(x => x.t), cooldown:S.program.cooldown.map(x => x.t),
               wq:S.program.warmup.map(x => x.q), cq:S.program.cooldown.map(x => x.q),
-              checks:{}, exs, sets};
+              checks:{}, exs, sets, base, comeback};
   save();
   askAlerts();
   unlockAudio();
   openWorkout();
+}
+/* Back after a break: one session about 10% lighter, then straight back
+   to the normal weights. */
+const BREAK_DAYS = 10;
+function daysOff(){
+  const last = S.log[S.log.length-1]; if(!last) return 0;
+  return Math.round((new Date(today()+'T12:00') - new Date(last.date+'T12:00')) / 86400000);
+}
+function lighter(ex, w){
+  if(ex.stack && STACKS[ex.stack]){ const v = snap(ex.stack, w*0.9); return v < w ? v : stepW(ex, w, -1); }
+  const inc = num(ex.inc) || 2.5;
+  let v = Math.round(w*0.9 / inc) * inc;
+  if(v >= w) v = w - inc;
+  if(ex.ramp && ex.type === 'weight') v = Math.max(Math.min(w, BAR), v);   // never below the empty bar
+  return Math.max(0, r1(v));
 }
 function openWorkout(){ if(view.name === 'workout') render(true); else go({name:'workout'}); }
 const exOf = id => S.active.exs.find(e => e.id === id);
@@ -525,9 +545,11 @@ function vWorkout(){
     return h;
   }
 
+  if(a.comeback) h += '<div class="note" style="margin-top:14px"><b>Welcome back.</b> It\'s been ' + a.comeback + ' days, so weights are about 10% lighter today. Back to normal next time.</div>';
   h += a.exs.map(exRow).join('');
   if(a.cooldown.length) h += '<div class="sec">Cool-down</div>' + checklist('c', a.cooldown, a.cq);
   h += '<button class="btn ' + (t.done === t.all ? 'pri ' : '') + 'big full" style="margin-top:22px" onclick="finish()">Finish workout</button>';
+  h += '<button class="btn quiet full" style="margin-top:8px;color:var(--tx3)" onclick="discard()">Discard workout</button>';
   return h;
 }
 function exRow(ex){
@@ -558,14 +580,17 @@ function tapSet(id, i){
   const a = S.active, ex = exOf(id), s = a.sets[id][i];
   unlockAudio();
   if(!s.done){
-    s.done = true; s.r = ex.hi; s.w = todayW(ex);
-    a.last = Date.now();
+    s.w = todayW(ex); s.done = true; s.r = ex.hi;
+    a.last = Date.now(); lastTap = {exId:id, i};
     const t = totals();
+    if(t.done < t.all) startRest(restFor(ex, s.r), id, i); else { stopRest(); toast('All sets done 💪'); }
   } else if(s.r > 0){
     s.r -= ex.type === 'time' ? 5 : 1;
     if(s.r < 0) s.r = 0;
+    retuneRest(ex, id, i, s.r);
   } else {
     s.done = false; s.r = ex.hi;
+    if(rest && rest.exId === id && rest.i === i) stopRest();
   }
   save(); render();
 }
@@ -612,7 +637,11 @@ function finish(){
     const best = topSet(done);
     if(prevBest && (best.w > prevBest.w || (best.w === prevBest.w && best.r > prevBest.r))) entry.prs.push({name:ex.name, txt:setTxt(ex, best)});
     entry.ex.push({id:ex.id, name:ex.name, type:ex.type, sets:done.map(s => ({w:s.w, r:s.r}))});
-    const j = judge(ex, sets);
+    let j = judge(ex, sets);
+    if(j && a.comeback && j.dir !== 'down'){
+      const b = (a.base || {})[ex.id];
+      j = b != null && j.w <= b ? {dir:'hold', w:b, fail:0, from:j.from} : j;
+    }
     if(j){
       S.prog[ex.id] = {w:j.w, fail:j.fail};
       if(j.dir !== 'hold') entry.changes.push({name:ex.name, dir:j.dir, txt:kg(j.from) + ' → ' + kg(j.w) + ' kg'});
@@ -621,14 +650,14 @@ function finish(){
   S.log.push(entry);
   S.lastDay = a.day;
   S.active = null;
-  save(); stopRest();
+  save(); stopRest(); lockHide();
   const v = {name:'summary', id:entry.id, depth:0};
   history.replaceState(v, ''); view = v; render(true);
 }
 function discard(){
   if(!S.active) return;
   if(!confirm('Discard this workout? Nothing from it will be saved.')) return;
-  S.active = null; save(); stopRest(); tab('home');
+  S.active = null; save(); stopRest(); lockHide(); tab('home'); toast('Workout discarded');
 }
 
 /* ── SUMMARY ─────────────────────────────────────────────────────────── */
@@ -835,6 +864,7 @@ function vSettings(){
   h += '<div class="sec">During workouts</div><div class="list">' +
     toggleRow('awake', 'Keep the screen on', 'So you can glance at the next set') +
     toggleRow('sound', 'Beep when rest is over', '') +
+    toggleRow('lock', 'Lock-screen buttons', 'Tick sets from the lock screen without unlocking. Needs notifications on.') +
     '<div class="row"><div class="row-m"><b>Lock-screen alert when rest ends</b><span>' +
       (perm === 'granted' ? 'On' : perm === 'denied' ? 'Blocked — allow notifications for this site in Chrome settings' : perm === 'unsupported' ? 'Not supported on this browser' : 'Off') + '</span></div>' +
       (perm === 'default' ? '<button class="btn" style="min-height:40px" onclick="askAlerts(true)">Turn on</button>' : '') + '</div></div>';
@@ -843,7 +873,7 @@ function vSettings(){
   return h;
 }
 function toggleRow(k, t, s){
-  return '<button class="toggle' + (S.settings[k] ? ' on' : '') + '" onclick="S.settings.' + k + '=!S.settings.' + k + ';save();render()"><span class="row-m"><b>' + t + '</b>' + (s ? '<span>' + s + '</span>' : '') + '</span><span class="sw"></span></button>';
+  return '<button class="toggle' + (S.settings[k] ? ' on' : '') + '" onclick="S.settings.' + k + '=!S.settings.' + k + ';save();render()' + (k === 'lock' ? ';if(S.settings.lock)askAlerts(true)' : '') + '"><span class="row-m"><b>' + t + '</b>' + (s ? '<span>' + s + '</span>' : '') + '</span><span class="sw"></span></button>';
 }
 function backupJSON(){ return JSON.stringify({app:'my-program', version:2, exported:new Date().toISOString(), state:S}); }
 function markBackup(){ S.lastBackup = today(); save(); render(); }
@@ -885,9 +915,21 @@ function resetAll(){
 /* ── REST TIMER ──────────────────────────────────────────────────────────
    Based on timestamps, so it stays right when the phone sleeps. The service
    worker shows a notification if the page can't beep (screen locked). */
-function startRest(sec){
+/* Rest length follows how the set went (like StrongLifts): the normal rest
+   if you hit the top of the range, +1 min if you came up short, +2 min if
+   you missed the bottom of the range. Tapping a rep off retunes the timer. */
+function restFor(ex, r){ const b = num(ex.rest); return r >= ex.hi ? b : r >= ex.lo ? b + 60 : b + 120; }
+function restKind(ex, r){ return r >= ex.hi ? 'Rest' : r >= ex.lo ? 'Rest · tough set' : 'Rest · missed reps'; }
+function startRest(sec, exId, i){
   sec = Math.max(0, Math.round(num(sec))); if(!sec) return;
-  rest = {end:Date.now() + sec*1000, dur:sec};
+  const now = Date.now();
+  rest = {start:now, end:now + sec*1000, dur:sec, exId:exId || null, i:i == null ? null : i, label:'Rest'};
+  if(S.active){ S.active.rest = rest; save(); }
+  scheduleAlarm(); tick();
+}
+function retuneRest(ex, id, i, r){
+  if(!rest || rest.exId !== id || rest.i !== i) return;
+  rest.dur = restFor(ex, r); rest.end = Math.max(Date.now() + 1000, rest.start + rest.dur*1000); rest.label = restKind(ex, r);
   if(S.active){ S.active.rest = rest; save(); }
   scheduleAlarm(); tick();
 }
@@ -897,7 +939,7 @@ function stopRest(){ rest = null; if(S.active){ delete S.active.rest; save(); } 
 function restDone(){
   rest = null; if(S.active){ delete S.active.rest; save(); }
   restGoUntil = Date.now() + 4000;
-  swMsg({type:'cancel-rest-alarm'});
+  if(document.visibilityState === 'visible') swMsg({type:'cancel-rest-alarm'});
   if(document.visibilityState === 'visible'){ if(S.settings.sound) beep(); if(navigator.vibrate) navigator.vibrate([200, 100, 200]); }
 }
 function tick(){
@@ -908,7 +950,7 @@ function tick(){
   bar.classList.toggle('hide', !inWk || (!rest && !showGo));
   bar.classList.toggle('go', showGo);
   if(rest){
-    $('restK').textContent = 'Rest'; $('restT').textContent = mmss((rest.end - now)/1000);
+    $('restK').textContent = rest.label || 'Rest'; $('restT').textContent = mmss((rest.end - now)/1000);
     $('restFill').style.width = Math.min(100, 100 * (1 - (rest.end - now)/(rest.dur*1000))) + '%';
     $('restSkipBtn').textContent = 'Skip';
   } else if(showGo){
@@ -955,11 +997,71 @@ async function wake(){
     else if(!want && wakeLock){ await wakeLock.release(); wakeLock = null; }
   }catch(e){ wakeLock = null; }
 }
-document.addEventListener('visibilitychange', () => { tick(); wake(); });
+/* ── LOCK-SCREEN BUTTONS ─────────────────────────────────────────────────
+   While a workout is on and the screen is off, a notification shows the next
+   set with "✓ Done set" and "−1 rep" buttons. The service worker handles the
+   taps and keeps a small queue in Cache Storage; the app applies it when it
+   wakes up, so nothing is lost. */
+const LOCK_CACHE = 'myprogram-lock';
+let lastTap = null;          // last set ticked, for "−1 rep"
+const lockOn = () => S.settings.lock !== false && 'Notification' in window && Notification.permission === 'granted' && 'caches' in window;
+function lockPlan(){
+  const a = S.active; if(!a) return null;
+  const sets = [];
+  a.exs.forEach(ex => a.sets[ex.id].forEach((x, i) => sets.push({exId:ex.id, i, name:ex.name, of:a.sets[ex.id].length,
+    w:x.done ? x.w : todayW(ex), r:x.r, done:x.done, hi:ex.hi, lo:ex.lo, type:ex.type, rest:num(ex.rest)})));
+  return {lock:lockOn(), sets, last:lastTap, restStart:rest ? rest.start : 0, restEnd:rest ? rest.end : 0, restDur:rest ? rest.dur : 0};
+}
+let lockQ = Promise.resolve();
+function lockWrite(){
+  if(!('caches' in window)) return lockQ;
+  const plan = lockPlan();
+  lockQ = lockQ.then(() => caches.open(LOCK_CACHE)).then(c => plan ? c.put('./__plan', new Response(JSON.stringify(plan))) : c.delete('./__plan')).catch(() => {});
+  return lockQ;
+}
+function lockHide(){
+  swMsg({type:'lock-hide'});
+  if('caches' in window) lockQ = lockQ.then(() => caches.open(LOCK_CACHE)).then(c => Promise.all([c.delete('./__plan'), c.delete('./__queue')])).catch(() => {});
+}
+async function lockApply(){
+  if(!('caches' in window) || !S.active) return;
+  try{
+    await lockQ;
+    const c = await caches.open(LOCK_CACHE), r = await c.match('./__queue');
+    if(!r) return;
+    const q = await r.json(); await c.delete('./__queue');
+    if(!q || !q.length) return;
+    q.forEach(it => {
+      const ex = exOf(it.exId), x = S.active && S.active.sets[it.exId] && S.active.sets[it.exId][it.i];
+      if(!ex || !x) return;
+      if(it.t === 'done' && !x.done){ x.done = true; x.r = ex.hi; x.w = it.w; S.active.last = it.at; lastTap = {exId:it.exId, i:it.i}; }
+      else if(it.t === 'minus' && x.done){ x.r = Math.max(0, x.r - (ex.type === 'time' ? 5 : 1)); }
+    });
+    const pr = await c.match('./__plan'), plan = pr ? await pr.json() : null;
+    if(plan && plan.restEnd > Date.now()){
+      const l = lastTap && exOf(lastTap.exId), lx = l && S.active.sets[lastTap.exId][lastTap.i];
+      rest = {start:plan.restStart, end:plan.restEnd, dur:plan.restDur || 60, exId:lastTap && lastTap.exId, i:lastTap && lastTap.i, label:l && lx ? restKind(l, lx.r) : 'Rest'};
+      S.active.rest = rest;
+    }
+    save(); if(view.name === 'workout' || view.name === 'home') render(); tick();
+    const nd = q.filter(x => x.t === 'done').length;
+    if(document.visibilityState === 'visible') toast(nd ? nd + (nd === 1 ? ' set' : ' sets') + ' logged from the lock screen' : 'Updated from the lock screen');
+  }catch(e){}
+}
+document.addEventListener('visibilitychange', () => {
+  if(document.visibilityState === 'hidden'){
+    if(S.active && lockOn()) lockWrite().then(() => swMsg({type:'lock-show'}));
+  } else {
+    swMsg({type:'lock-hide'}); lockApply();
+  }
+  tick(); wake();
+});
+if(navigator.serviceWorker) navigator.serviceWorker.addEventListener('message', e => { if(e.data && e.data.type === 'lock-tick') lockApply(); });
 
 /* ── START ───────────────────────────────────────────────────────────── */
 if(navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 if(S.active && S.active.rest && S.active.rest.end > Date.now()) rest = S.active.rest;
+if(S.active) setTimeout(lockApply, 300);
 (function init(){
   const v = (S.active && S.active.date === today()) ? {name:'workout', depth:0} : {name:'home', depth:0};
   history.replaceState(v, ''); view = v; render(true);
